@@ -88,6 +88,8 @@ Server (`server/`, Node + Express 5 + ws, run by tsx in development; esbuild bun
 - `lead.ts`: the floor lead (docs/floor-lead.md): one standing agent per floor, extra to its team, that triages stuck PRs
   through its own office tools (no merge, no new issues, no shell; escalate only with a complete brief), its wake
   rules, models and prompts. `rebuild.ts`: the office's safety net when the lead's tries are spent or it is off.
+- `approval.ts`: the manager's PR decisions (approve, keep paused), kept by PR number with a patch-id style fingerprint of
+  the PR's own changes, so main merged into a waiting branch keeps them (docs/how-it-works.md, "How a decision is kept").
 - `backend.ts`: the `Backend` interface (everything touching GitHub, git, disk and sessions) and `realBackend`.
 - `machines.ts`: agents' machines, `MachineProvider`: each agent's own clone, worktree and temp folder (the local
   provider is folders under `<SWARM_HOME>/machines/<machine>/`, in `workspace.ts`; containers and cloud VMs come later).
