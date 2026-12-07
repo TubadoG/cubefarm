@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { DEFAULT_EMAIL, emailSettings } from '../shared/email.ts';
 import type { EmailInboxView, EmailSettings } from '../shared/types.ts';
 import { HttpError } from './httpError.ts';
-import { CEO_MAX, CEO_PARTS_MAX, ceoText, ceoTexts, colleagueHead, DENIED_EVERY_MS, emptyInbox, type GraphMessage, inboxUrl, INBOX_EVERY_MS, KEEP_IDS, loadInbox, MailInbox, screen, splitText, type InboxState } from './mailInbox.ts';
+import { ASK_FOR_NUMBER, CEO_MAX, CEO_PARTS_MAX, ceoText, ceoTexts, colleagueHead, DENIED_EVERY_MS, emailDecisions, emptyInbox, type GraphMessage, inboxUrl, INBOX_EVERY_MS, KEEP_IDS, loadInbox, MailInbox, screen, splitText, type InboxState } from './mailInbox.ts';
+import type { TeamsDecisionCommand } from './teamsDecision.ts';
 
 // Replies to the office mailbox (docs/email.md, "Reading replies"): the screen (the manager's addresses, the sender
 // checks, auto-replies), what the CEO gets, and the poller through a fake Graph: exactly once across restarts, the
@@ -142,6 +143,8 @@ function rig(o: { settings?: Partial<EmailSettings>; state?: InboxState; replies
   const notes: string[] = [];
   const saved: string[] = [];
   const views: EmailInboxView[] = [];
+  const decided: TeamsDecisionCommand[][] = [];
+  const mailed: { to: string; subject: string; text: string }[] = [];
   const inbox = new MailInbox({
     state: () => state,
     settings: () => settings,
@@ -156,11 +159,16 @@ function rig(o: { settings?: Partial<EmailSettings>; state?: InboxState; replies
       as.push(colleague?.email ?? 'manager');
     },
     note: (text) => void notes.push(text),
+    decide: async (cmds) => {
+      decided.push(cmds);
+      return cmds.map((c) => `Done: #${'number' in c ? c.number : '?'} approved the merge.`);
+    },
+    reply: async (to, subject, text) => void mailed.push({ to, subject, text }),
     changed: (v) => void views.push(v),
     log: () => undefined,
     now: () => now,
   });
-  return { inbox, state, settings, calls, replies, delivered, as, notes, saved, views, advance: (ms: number) => (now += ms) };
+  return { inbox, state, settings, calls, replies, delivered, as, notes, saved, views, decided, mailed, advance: (ms: number) => (now += ms) };
 }
 
 const page = (...value: GraphMessage[]) => ({ status: 200, body: { value } });
@@ -324,5 +332,49 @@ describe('colleagues', () => {
     r.replies.push(page(mail({}, MARCUS.email)));
     await r.inbox.check();
     expect(r.delivered).toHaveLength(1);
+  });
+});
+
+// ---------- the manager's decisions by email ----------
+
+describe('decisions by email', () => {
+  const office = { subject: 'Re: Office: 9 decisions waiting', receivedDateTime: iso(T0 + 60_000) };
+
+  it('records "#153 Merge" from the manager, replies with what it did, and tells the CEO not to answer it again', async () => {
+    const r = rig({ state: { ...emptyInbox(), cursor: iso(T0) } });
+    r.replies.push(page(mail({ ...office, uniqueBody: { contentType: 'text', content: '#153 Merge\n#127 keep paused\n\nThanks' } })));
+    await r.inbox.check();
+    expect(r.decided).toEqual([[{ kind: 'merge', number: 153 }, { kind: 'hold', number: 127 }]]);
+    expect(r.mailed).toEqual([{ to: ME, subject: 'Re: Office: 9 decisions waiting', text: 'Done: #153 approved the merge.\nDone: #127 approved the merge.' }]);
+    expect(r.delivered[0]).toContain('The office already applied these decision answers from this email');
+  });
+
+  it('ignores the same text from anyone else, a colleague included', async () => {
+    const r = rig({ state: { ...emptyInbox(), cursor: iso(T0) }, settings: { colleagues: [{ name: 'Marcus', email: 'marcus@bcco.example.com' }] } });
+    r.replies.push(page(
+      mail({ ...office, uniqueBody: { contentType: 'text', content: '#153 Merge' } }, 'ada@acme.example.com'),
+      mail({ ...office, id: 'AAMk-3', internetMessageId: '<m3@bcco>', uniqueBody: { contentType: 'text', content: '#153 Merge' } }, 'marcus@bcco.example.com'),
+    ));
+    await r.inbox.check();
+    expect(r.decided).toEqual([]);
+    expect(r.mailed).toEqual([]);
+  });
+
+  it('asks once per thread which PR was meant, and never loops', async () => {
+    const r = rig({ state: { ...emptyInbox(), cursor: iso(T0) } });
+    r.replies.push(page(mail({ ...office, uniqueBody: { contentType: 'text', content: 'Merge' } })));
+    await r.inbox.check();
+    r.replies.push(page(mail({ ...office, id: 'AAMk-4', internetMessageId: '<m4@bcco>', receivedDateTime: iso(T0 + 120_000), uniqueBody: { contentType: 'text', content: 'Merge.' } })));
+    r.advance(INBOX_EVERY_MS);
+    await r.inbox.check();
+    expect(r.decided).toEqual([]);
+    expect(r.mailed).toEqual([{ to: ME, subject: 'Re: Office: 9 decisions waiting', text: ASK_FOR_NUMBER }]);
+    expect(r.state.asked).toEqual(['office: 9 decisions waiting']);
+  });
+
+  it('never takes quoted or forwarded text for a decision', () => {
+    expect(emailDecisions(mail({ uniqueBody: { contentType: 'text', content: '> #153 Merge\nSee below' } }))).toEqual([]);
+    expect(emailDecisions(mail({ subject: 'Fw: decisions', uniqueBody: { contentType: 'text', content: '#153 Merge' } }))).toEqual([]);
+    expect(emailDecisions(mail({ uniqueBody: { contentType: 'text', content: 'approve #114' } }))).toEqual([{ kind: 'approve', number: 114 }]);
   });
 });

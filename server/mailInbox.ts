@@ -5,10 +5,13 @@
 // or people the manager listed) passes the same screen and reaches the CEO under their own name, framed so it never
 // carries the manager's authority (swarm.ts queues it as a colleague job of its own). Nothing is marked read or moved
 // (Mail.Read is enough), links and attachments are never opened, and no body is logged. A cursor and the ids handled
-// are saved before delivery, so a restart never delivers an email twice.
+// are saved before delivery, so a restart never delivers an email twice. The manager's own email may answer decisions
+// ("approve #114", "#114 merge", "#127 keep paused", one per line: teamsDecision.ts): the office applies them as card
+// commands and replies once with what it did. Nobody else's email decides anything.
 import type { EmailColleague, EmailInboxView, EmailSettings, InboundEmailView } from '../shared/types.ts';
 import { emailAddress, findColleague } from '../shared/email.ts';
 import { HttpError } from './httpError.ts';
+import { looksLikeDecision, parseTeamsDecisions, type TeamsDecisionCommand } from './teamsDecision.ts';
 
 export const INBOX_EVERY_MS = 2 * 60_000;
 /** After a 403 (the app can't read the mailbox): one check every 30 minutes until one succeeds. */
@@ -157,6 +160,27 @@ export function ceoTexts(m: GraphMessage, from?: FromColleague): string[] {
   return chunks.map((c, i) => `${head(i + 1, n)}${c}${i === n - 1 ? `${cut ? cutNote : ''}${note}` : ''}`);
 }
 
+/** The new text of an email (its uniqueBody), tidied. */
+export function emailBody(m: GraphMessage): string {
+  return (m.uniqueBody?.content ?? '').replace(/\r\n?/g, '\n').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/** The manager's decision commands in an email's new text; quoted and forwarded text never counts. */
+export function emailDecisions(m: GraphMessage): TeamsDecisionCommand[] {
+  if (/^\s*(?:-+\s*)?forwarded message/im.test(emailBody(m)) || /^\s*fwd?:/i.test(m.subject ?? '')) return [];
+  const own = emailBody(m)
+    .split('\n')
+    .filter((l) => !/^\s*>/.test(l))
+    .join('\n');
+  return parseTeamsDecisions(own);
+}
+
+/** A thread's key for "ask once": its subject without Re:/Fw: prefixes. */
+export const threadKey = (subject: string | undefined) => (subject ?? '').replace(/^\s*((re|fw|fwd)\s*:\s*)+/i, '').replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 200);
+
+/** How a decision email's results read to the manager, and the note the CEO gets so it doesn't answer them again. */
+export const ASK_FOR_NUMBER = 'Which PR? Reply with one line per PR, for example "approve #114", "#114 merge" or "#127 keep paused". The office asks only once per thread.';
+
 /** The first phone message for an email (kept for callers that need only one). */
 export function ceoText(m: GraphMessage): string {
   return ceoTexts(m)[0];
@@ -172,10 +196,13 @@ export interface InboxState {
   lastCheck: number | null;
   lastError: string | null;
   deniedAt: number | null; // a 403 the manager was told about; cleared by a check that succeeds
+  asked: string[]; // threads (threadKey) where the office already asked the manager which PR they meant: never twice
 }
 
+const KEEP_ASKED = 100;
+
 export function emptyInbox(): InboxState {
-  return { cursor: null, seen: [], items: [], lastCheck: null, lastError: null, deniedAt: null };
+  return { cursor: null, seen: [], items: [], lastCheck: null, lastError: null, deniedAt: null, asked: [] };
 }
 
 export function loadInbox(raw: unknown): InboxState {
@@ -187,6 +214,7 @@ export function loadInbox(raw: unknown): InboxState {
     lastCheck: typeof s.lastCheck === 'number' ? s.lastCheck : null,
     lastError: typeof s.lastError === 'string' ? s.lastError : null,
     deniedAt: typeof s.deniedAt === 'number' ? s.deniedAt : null,
+    asked: Array.isArray(s.asked) ? s.asked.filter((x) => typeof x === 'string').slice(-KEEP_ASKED) : [],
   };
 }
 
@@ -203,6 +231,10 @@ export interface InboxDeps {
   deliver(text: string, colleague?: EmailColleague): Promise<void> | void;
   /** A note from the office in the phone thread. */
   note(text: string): void;
+  /** Apply the manager's decision commands (as card commands); one result line each. */
+  decide?(commands: TeamsDecisionCommand[]): Promise<string[]>;
+  /** Reply to the manager by email (what the office did with their decision email). */
+  reply?(to: string, subject: string, text: string): Promise<void>;
   /** The view changed (the swarm saves the state soon and broadcasts it). */
   changed(view: EmailInboxView): void;
   log(line: string): void;
@@ -315,11 +347,48 @@ export class MailInbox {
       if (colleague) {
         const canReply = settings.recipients.some((r) => r.email === colleague.email);
         for (const part of ceoTexts(m, { colleague, canReply })) await this.deps.deliver(part, colleague);
-      } else if (verdict.ok) for (const part of ceoTexts(m)) await this.deps.deliver(part);
+      } else if (verdict.ok) {
+        const parts = ceoTexts(m);
+        const applied = await this.decide(m, item.from, s);
+        if (applied) parts[parts.length - 1] += `\n\n(The office already applied these decision answers from this email: ${applied} Do not answer them again.)`;
+        for (const part of parts) await this.deps.deliver(part);
+      }
     }
     const v = this.view();
     this.deps.changed(v);
     return v;
+  }
+
+  /**
+   * The manager's decision commands in their email: applied, and the results sent back to them. An email that reads
+   * like a decision but names no PR gets one question per thread, never more. Returns the results for the CEO's note.
+   */
+  private async decide(m: GraphMessage, from: string, s: InboxState): Promise<string | null> {
+    if (!this.deps.decide) return null;
+    const commands = emailDecisions(m);
+    const thread = threadKey(m.subject);
+    const subject = `Re: ${(m.subject ?? '').replace(/^\s*((re|fw|fwd)\s*:\s*)+/i, '').trim() || 'your decision'}`.slice(0, 150);
+    const send = async (text: string) => {
+      try {
+        await this.deps.reply?.(from, subject, text);
+      } catch (err) {
+        this.deps.log(`inbox: decision reply not sent: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    };
+    const real = commands.filter((c) => c.kind !== 'no-number');
+    if (!real.length) {
+      if ((commands.length || looksLikeDecision(emailBody(m))) && !s.asked.includes(thread)) {
+        s.asked.push(thread);
+        if (s.asked.length > KEEP_ASKED) s.asked.splice(0, s.asked.length - KEEP_ASKED);
+        await this.deps.persist(); // before the reply: a restart never asks twice
+        await send(ASK_FOR_NUMBER);
+      }
+      return null;
+    }
+    const results = await this.deps.decide(real);
+    this.deps.log(`📥 inbox: ${from} decided by email: ${results.join(' ')}`);
+    await send(results.join('\n'));
+    return results.join(' ').slice(0, 600);
   }
 
   private async failed(why: string): Promise<EmailInboxView> {

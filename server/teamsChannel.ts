@@ -16,7 +16,7 @@ import { BOT_REPLIES_PER_THREAD, directChatId, postsToday, TEAMS_DAY_MS, teamsOn
 import type { TeamsColleague, TeamsDirectView, TeamsMessageView, TeamsSettings, TeamsView } from '../shared/types.ts';
 import { NO_MESSAGE } from './ceo.ts';
 import { HttpError } from './httpError.ts';
-import { parseTeamsDecisions, type TeamsDecisionCommand } from './teamsDecision.ts';
+import { looksLikeDecision, parseTeamsDecisions, type TeamsDecisionCommand } from './teamsDecision.ts';
 
 /** After a 403 (the app can't read the channel): one check every 30 minutes until one succeeds. */
 export const DENIED_EVERY_MS = 30 * 60_000;
@@ -172,15 +172,7 @@ export function isAck(text: string): boolean {
   return words.length <= 8 && words.every((w) => ACK_WORDS.has(w));
 }
 
-const DECISION_LIKE = [
-  /^\s*decision\s*[:-]/im,
-  /\b(approve[ds]?|decline[ds]?|reject(?:ed)?|merge|ship)\b[^.\n]{0,40}#\d+/i,
-  /#\d+[^.\n]{0,40}\b(approved?|declined?|rejected|go ahead|ship it|merge it|option [a-c1-3])\b/i,
-  /\b(go with|pick|choose|i choose|we choose) option\b/i,
-];
-
-/** Whether prose reads like an answer to a decision and needs a command hint. */
-export const looksLikeDecision = (text: string) => DECISION_LIKE.some((re) => re.test(text));
+export { looksLikeDecision };
 
 function clip(text: string): string {
   if (text.length <= TEXT_MAX) return text || '(no text)';

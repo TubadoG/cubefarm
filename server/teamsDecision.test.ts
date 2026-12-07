@@ -21,6 +21,23 @@ describe('Teams decision commands', () => {
     ]);
   });
 
+  it.each([
+    ['#114 Merge', { kind: 'merge', number: 114 }],
+    ['#114 merge it.', { kind: 'merge', number: 114 }],
+    ['merge #114', { kind: 'merge', number: 114 }],
+    ['#114 approved', { kind: 'approve', number: 114 }],
+    ['#127 keep paused', { kind: 'hold', number: 127 }],
+    ['#127: keep it on hold', { kind: 'hold', number: 127 }],
+    ['hold #127', { kind: 'hold', number: 127 }],
+    ['@Zander #127 keep paused', { kind: 'hold', number: 127 }],
+  ])('reads number-first and merge or hold answers: %s', (text, cmd) => {
+    expect(parseTeamsDecisions(text)).toEqual([cmd]);
+  });
+
+  it('asks for a number on a bare merge or keep paused', () => {
+    expect(parseTeamsDecisions('Merge\nkeep paused')).toEqual([{ kind: 'no-number' }, { kind: 'no-number' }]);
+  });
+
   it('requires a bounded send-back note', () => {
     expect(parseTeamsDecisions('send back #123: Fix the tests.')).toEqual([{ kind: 'send-back', number: 123, note: 'Fix the tests' }]);
     expect(parseTeamsDecisions(`send back regn #123: ${'a'.repeat(MAX_DECISION_TEXT)}`)).toEqual([{ kind: 'send-back', repo: 'regn', number: 123, note: 'a'.repeat(MAX_DECISION_TEXT) }]);
