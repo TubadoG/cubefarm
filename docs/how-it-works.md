@@ -20,12 +20,12 @@ The details behind the office: how an issue becomes a merged pull request, who d
 4. **Evidence on the PR.** The server uploads the screenshots to an orphan branch called `swarm-qa-evidence`, so evidence never lands in your code, and posts a comment on the PR. The comment contains the verdict, a table of checks, the commands run, and the screenshots.
 5. **Fail → fix → re-test.** If QA fails, the report goes back to the agent who wrote the PR, who resumes their own session and pushes fixes to the same branch. If they're busy on something else, any free agent takes the fix instead. The PR then goes back to QA for the next round, which checks last round's findings first, then tests what changed since the commit it last tested plus a quick smoke of the main flow. A PR that already conflicts with the default branch goes back to its author to merge it before QA tests it. A fix session that pushes nothing is asked once more to push, or to say why nothing needs to change (then QA re-tests it). After 6 failed QA rounds, or 3 fix sessions in a row that fail or push nothing, it's flagged **needs you**.
 6. **Merge.** Once QA passes, the PR moves to **Ready to merge**. With **auto-merge** on for the floor (the default; switch it in the manager's console or on the Kanban board), the office takes it from there:
-   - It waits for GitHub's checks (Actions, Vercel and so on) and merges as soon as they're green, but only the exact commit QA signed off on. Commits pushed after the sign-off go back through QA first.
+   - It waits for GitHub's checks (Actions, Vercel and so on) and merges as soon as they're green, but only the exact commit QA signed off on. Commits pushed after the sign-off go back through QA first, unless they leave the PR's own changes as they were: main merged into the branch (by the office or a developer) moves the sign-off to the new head with no QA round (see [How a decision is kept](#how-a-decision-is-kept)).
    - If checks fail, or the PR conflicts with the default branch because other work merged first, a free agent gets the failing checks or the conflict, fixes the branch, and QA re-tests it when the code changed (after a conflict fix, a lighter re-check of the merge, CI and the feature). After 5 such fixes it's flagged **needs you**.
    - It squash-merges (falling back to a merge commit if the repo doesn't allow squash), deletes the remote branch, and updates the branch first if the repo only merges up-to-date branches.
-   - If GitHub refuses the merge (say, branch protection wants an approving review), your phone gets a message and the office retries every 10 minutes. Checks still running after 30 minutes also get a message.
+   - If GitHub refuses the merge (say, branch protection wants an approving review), your phone gets a message and the office retries every 10 minutes. If it refuses because the office's GitHub account may not merge on that repo, you hear that once per repo, plainly, and are never asked about those PRs again: merge them yourself or grant the permission. Checks still running after 30 minutes also get a message.
    - Only `swarm/` branches merge themselves. PRs people opened are left for you.
-   - **Hold for my review** (in the floor's settings in the manager's console): one path pattern per line (`migrations/`, `.github/**`, `*.sql`; `**` crosses folders, `*` doesn't, a name without a slash matches at any depth). A PR that changes a matching file, or carries the `swarm:hold` label, still goes through QA and fixes as usual, but never merges itself: once it passes, its card says **held for you**, the phone's message names the file or the label, and the push alert follows with its decision brief (see [Decisions and their briefs](#decisions-and-their-briefs)).
+   - **Hold for my review** (in the floor's settings in the manager's console): one path pattern per line (`migrations/`, `.github/**`, `*.sql`; `**` crosses folders, `*` doesn't, a name without a slash matches at any depth). A PR that changes a matching file, or carries the `swarm:hold` label, still goes through QA and fixes as usual, but never merges itself: once it passes, its card says **held for you**, the phone's message names the file or the label, and the push alert follows with its decision brief (see [Decisions and their briefs](#decisions-and-their-briefs)). Once a `swarm:hold` PR has passed, it is **frozen**: the office doesn't update its branch, send its conflicts back, re-test it or write it a new card or brief until you approve it or remove the label.
    - **Routine work only** (on by default, next to **Auto-merge** in the manager's console): only small, everyday work merges itself. A PR is held for you, as above, when it changes database migrations or schema (`migrations/`, `*.sql`, `schema.*`, `*.prisma`), sign-in or permissions (`auth/`, `*auth.*`, `*permission*`), secrets or keys (`.env*`, `*secret*`, `*.pem`), deploys, CI or infrastructure (`.github/workflows/`, `Dockerfile`, `docker-compose*`, `*.tf`, `infra/`, `deploy/`, `k8s/`), or dependencies (`package.json`, lockfiles, `requirements*.txt`, `pyproject.toml`, `go.mod`, `Cargo.toml`, …), or when it changes more than 400 lines. The full list is `ROUTINE_RULES` in `shared/holds.ts`. To let every passing PR merge itself again, untick **Routine work only**; to stop all merging, untick **Auto-merge**.
 
    A stuck PR (3 failed QA rounds, 3 merge fixes, or fix sessions that keep failing) goes to the floor's **lead** first (docs/floor-lead.md): one standing employee per floor, extra to its team, whose card says **🧭 Floor lead is on it** while it reads the QA report and the checks, then retries QA, sends it back for a fix with a note, re-runs a flaky check, closes it (its issue stays open, to be built again) or rebuilds it. When the lead's two looks don't move a PR, or the floor has its lead turned off, the office **rebuilds** it instead of asking you, whatever the reason (an unknown one too): it closes the PR with a comment (the branch is kept), tells the next developer on its issue to start again from main and reuse the old branch (or files an issue when the PR linked none), and puts the issue back in auto-assign's line. If GitHub refuses the rebuild, the office tries again every 30 minutes. Only a PR held for a business reason (`swarm:hold`, your hold paths, or a decision brief; work that is only "not routine" doesn't count) still comes to you. It shows **needs you**, with a phone message, only when the lead escalates a business decision (escalate is refused without a complete decision brief), or when a rebuilt change gets stuck again: then you get a decision brief in the Decision room recommending to park it, and with no reply by the floor's decision timeout the office closes it and leaves the issue for later. On every stuck card the highlighted button is the office's pick, with its reason underneath.
@@ -126,6 +126,38 @@ the CEO rewrites the brief with `write_brief` when your question shows it was un
 `{"choice":"send-back","note":"…"}`, `{"choice":"close"}`) and `POST /api/decisions/:owner%2F:repo/:n/ask`
 (`{"question":"…"}`). The answer rules are in `server/decisionAnswer.ts`, the links and the countdown in
 `shared/decisions.ts`.
+
+### How a decision is kept
+
+Your decision on a PR is recorded by its number, with a fingerprint of the PR's own changes, who decided, how (the
+Decision room, Teams or email) and when (`prDecisions` in `state.json`, `server/approval.ts`). The fingerprint works
+like `git patch-id`: the lines the PR adds and removes in each file of its merge-base..head diff, without line numbers
+or context, so main moving under the PR leaves it unchanged. Not the head commit: repos that only merge up-to-date
+branches make the office merge main into every waiting PR after each merge, which moves the head but not the change.
+
+- **Approved** (approve or merge): main moving changes nothing for you. The office updates the branch, waits for the
+  required checks to be green on the new head and squash-merges it, usually at its next sync. No new card, brief or
+  QA round.
+- **The PR's own changes moved after you approved** (a developer pushed, or a conflict fix rewrote its lines): QA
+  tests it again and your approval stays. QA is told you approved an earlier version and reports a business-level
+  change (product behaviour, scope, naming, licensing, spend) if there is one: only then does it come back to you as
+  a new decision. Otherwise it merges.
+- **Kept paused** (`#127 keep paused`): the office adds `swarm:hold` and records the answer, so the PR is frozen with no
+  card. Removing the label releases it; approving it later replaces the answer.
+- **Sent back or closed**: the decision goes; the PR's next pass is a new question.
+- A PR with a decision on record for its current changes never gets a card, a brief, an alert or a digest line. At
+  start the office clears cards left from before for PRs already decided.
+
+### Answers from Teams and email
+
+Besides the Decision room, your own messages answer decisions, one command per line with the PR number:
+`approve #114`, `#114 merge` (or `merge #114`), `#127 keep paused` (or `hold #127`), plus the card commands in
+docs/teams.md. In Teams only your Entra object id counts; by email only your own addresses (Settings → Email →
+**Count email from these addresses as mine**) after the sender checks, and only the new text of the email (no quoted
+or forwarded text). Nobody else's message decides anything. An approve, merge or keep-paused answer also counts for an
+office PR that has no card right now (QA is testing it, or a developer is fixing it): it is recorded, and the PR merges
+once QA passes and its checks are green. The office replies with what it did. An email that reads like an answer but
+names no PR gets one reply asking for `approve #N`, once per thread, never more.
 
 ## QA
 
