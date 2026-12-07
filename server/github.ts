@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CommandError, gh, ghJson } from './exec.ts';
 import type { GhRepoSummary, IssueInfo, PullInfo } from '../shared/types.ts';
+import type { PatchFile } from './approval.ts';
 
 // All GitHub access goes through the gh CLI so it reuses the user's existing `gh auth login`.
 
@@ -304,6 +305,15 @@ export async function prDetails(fullName: string, number: number): Promise<PrDet
 export async function prFiles(fullName: string, number: number): Promise<string[]> {
   const out = await gh(['api', '--paginate', `repos/${fullName}/pulls/${number}/files?per_page=100`, '--jq', '.[].filename']);
   return out.split(/\r?\n/).filter(Boolean);
+}
+
+/** A PR's diff file by file (merge-base..head, as GitHub lists it), for the approval fingerprint (approval.ts). */
+export async function prPatch(fullName: string, number: number): Promise<PatchFile[]> {
+  const out = await gh(['api', '--paginate', `repos/${fullName}/pulls/${number}/files?per_page=100`, '--jq', '.[] | {filename, previous: .previous_filename, status, patch, sha} | tojson']);
+  return out
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as PatchFile);
 }
 
 export async function issueDetails(fullName: string, number: number): Promise<{ title: string; body: string; createdAt: string }> {

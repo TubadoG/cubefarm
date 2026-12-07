@@ -672,6 +672,8 @@ export function createDemoBackend(scale: DemoScale | null = null): Backend {
   const deskRepo = new Map<string, string>();
   // Desks whose pretend dependencies are installed: the first task on a desk installs, the next ones skip.
   const installedDesks = new Set<string>();
+  // Heads made by updateBranch (main merged in) → the PR's own head before it: the fake diff stays the same across them.
+  const mergedFrom = new Map<string, string>();
   // The branch each desk has checked out (null: detached), so a PR branch another desk holds plays out as for real (#199).
   // A pretend projects folder: the demo repos, one git folder that isn't on GitHub yet, and one plain folder.
   const folders = new Map<string, LocalFolder>();
@@ -778,7 +780,9 @@ export function createDemoBackend(scale: DemoScale | null = null): Backend {
     updateBranch: async (fullName, number) => {
       const pr = repos.get(fullName)?.pulls.find((p) => p.number === number);
       if (!pr) throw new Error('Unknown PR');
-      Object.assign(pr, { headSha: fakeSha(), mergeState: 'CLEAN' });
+      const head = fakeSha();
+      mergedFrom.set(head, mergedFrom.get(pr.headSha) ?? pr.headSha);
+      Object.assign(pr, { headSha: head, mergeState: 'CLEAN' });
       runChecks(pr, false);
     },
     failedRunLog: async (_fullName, runId) =>
@@ -808,6 +812,12 @@ export function createDemoBackend(scale: DemoScale | null = null): Backend {
       ...(number % 4 === 0 ? ['db/migrations/0007_add_index.sql'] : []),
       ...(number % 5 === 0 ? ['.github/workflows/ci.yml'] : []),
     ],
+    // The PR's own change: one file whose added line names its own head, so main merged in (updateBranch) keeps it.
+    prPatch: async (fullName, number) => {
+      const pr = repos.get(fullName)?.pulls.find((p) => p.number === number);
+      const own = pr ? (mergedFrom.get(pr.headSha) ?? pr.headSha) : 'gone';
+      return [{ filename: 'src/components/Toolbar.tsx', status: 'modified', patch: `@@ -1,3 +1,3 @@\n context\n-old line\n+change ${own}`, sha: own }];
+    },
     prDetails: async (fullName, number) => {
       const pr = repos.get(fullName)?.pulls.find((p) => p.number === number);
       if (!pr && forgotten(fullName, number)) {
