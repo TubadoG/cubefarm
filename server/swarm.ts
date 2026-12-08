@@ -26,8 +26,9 @@ import { followKeptCli, resumeNote, resumesAfterRestart } from './restartRecover
 import { emptyKimai, KimaiSync, loadKimai, type KimaiState } from './kimai.ts';
 import { findLogo, logoProblem, removeLogo, saveLogo } from './logo.ts';
 import { emptyInbox, loadInbox, MailInbox, type InboxState } from './mailInbox.ts';
-import { emptyTeams, loadTeams, TeamsChannel, type TeamsDecisionContext, type TeamsState } from './teamsChannel.ts';
+import { emptyTeams, loadTeams, TeamsChannel, type TeamsState } from './teamsChannel.ts';
 import type { TeamsDecisionCommand } from './teamsDecision.ts';
+import { decisionLine, decisionStands, loadPrDecisions, patchFingerprint, prDecisionKey, type DecisionVia, type PrDecision, type PrVerdict } from './approval.ts';
 import { DEFAULT_TEAMS, postsToday, teamsOn, teamsProblem, teamsSettings } from '../shared/teams.ts';
 import type { WorkSession } from './timesheets.ts';
 import { sessionTranscriptTokens } from './transcript.ts';
@@ -71,7 +72,7 @@ import { decisionKeyOf, decisionLink, MAX_DECISION_TEXT, parseDecisionChoice, ty
 import { buildDigest, digestDay, digestDue, excerpt, MERGED_WINDOW_MS, mergedSince, needsInputIssues, waitingPulls, type DecisionInfo, type DigestFloor } from './digest.ts';
 import { agentActivity, lineActivity, sameActivity, type SeenActivity } from '../shared/activity.ts';
 import { WeatherService } from './weather.ts';
-import { blockers, holdUps, setDependsOn, waitsMessage } from '../shared/issues.ts';
+import { blockers, HOLD_LABEL, holdUps, setDependsOn, waitsMessage } from '../shared/issues.ts';
 import { holdReason, notRoutine, parseHoldPaths } from '../shared/holds.ts';
 import { dayKey, journalFrame, legacyAgent, legacyRequest } from '../shared/journal.ts';
 import { cleanStyle, HAIR_COLORS, SKIN_TONES, type AgentStyle } from '../shared/looks.ts';
@@ -187,8 +188,7 @@ interface QaRecord extends Omit<QaView, 'ceoLooking' | 'stuckPick'> {
   sessionFailures: number;
   testedSha: string | null; // the head commit QA is testing
   passedSha: string | null; // the head commit QA signed off on: auto-merge merges exactly that
-  approvedSha?: string | null; // the head the manager approved; a conflict-only fix carries the approval forward
-  approvedAt?: number | null;
+  passedPatch?: string | null; // the fingerprint of the PR's own changes at passedSha (approval.ts): main merged in keeps it
   conflictFixSha?: string | null; // a stuck PR has already been sent for conflict resolution on this head
   fixReason: 'qa' | 'checks' | 'conflict' | null; // why it was last sent back to a developer
   mergeFixes: number; // fix rounds since the last QA pass, manager retry or conflict handoff to the lead
@@ -208,6 +208,9 @@ interface QaRecord extends Omit<QaView, 'ceoLooking' | 'stuckPick'> {
   parkBy: number | null; // a rebuild stuck again went to the manager with a park brief (rebuild.ts): closed at this time if nobody answers; null: no deadline
   parked: boolean; // it went to the manager with that brief
 }
+
+/** A QA record as saved before fingerprints: its approval becomes a PrDecision (approval.ts loadPrDecisions). */
+type LegacyApproval = { repoId: string; prNumber: number; approvedSha?: string | null; approvedAt?: number | null };
 
 /** An issue whose stuck PR the office closed and built again (rebuild.ts). */
 interface RebuildRecord {
@@ -273,6 +276,8 @@ interface Persisted {
   kimai: KimaiState; // time tracking's outbox (kimai.ts)
   emailInbox: InboxState; // replies read from the office mailbox (mailInbox.ts)
   teams: TeamsState; // the Teams channel: what was read, the CEO's posts and threads (teamsChannel.ts)
+  prDecisions: PrDecision[]; // the manager's decisions on PRs, by PR number and fingerprint (approval.ts)
+  mergeDenied: string[]; // repos where GitHub refused the office's merge for lack of permission: the manager was told once
 }
 
 /** A Decision room card's own state: its thread with the CEO, and the manager's answer. */
@@ -334,6 +339,7 @@ interface QaReport {
   commands: { command: string; result: string }[];
   screenshots: string[];
   fixInstructions?: string;
+  businessChange?: string; // asked only after the manager approved an earlier version: what changed for the business
 }
 
 // ---------- flavour ----------
@@ -407,6 +413,8 @@ const FULL_HOUSE = 4;
 const OPS_EVENTS = new Set<ServerEvent['type']>(['repo', 'repoRemoved', 'agent', 'agentRemoved', 'qa', 'qaRemoved', 'ceo']);
 const OPS_TICK_MS = 30_000;
 const TEAMS_TICK_MS = 15_000; // the Teams channel checks whether a read is due (teamsChannel.ts: every 30 s or more)
+/** GitHub's answers when the office's account may not merge (as opposed to a merge GitHub refuses for now). */
+const NO_MERGE_RIGHTS = /\b(permission|not authori[sz]ed|must have (?:admin|write|maintain)|resource not accessible|forbidden|HTTP 403)\b/i;
 const INBOX_TICK_MS = 30_000; // the inbox checks whether a read is due (mailInbox.ts: every 2 minutes, 30 after a 403)
 const DIGEST_TICK_MS = 60_000; // the daily digest checks whether it is due (server/digest.ts digestDue)
 const DECISION_TICK_MS = 5 * 60_000; // the decision clock reads briefs and replies, and applies defaults (decisionClock.ts)
@@ -483,6 +491,7 @@ const QA_SCHEMA: Record<string, unknown> = {
       items: { type: 'string' },
     },
     fixInstructions: { type: 'string', description: 'When the verdict is fail: precise, actionable instructions for the developer.' },
+    businessChange: { type: 'string', description: 'Only when told the manager approved an earlier version: the business-level change since then, in one sentence. Leave out when there is none.' },
   },
 };
 
@@ -510,6 +519,7 @@ function parseReport(result: SessionResult): QaReport | null {
     commands: Array.isArray(r.commands) ? r.commands.map((c) => ({ command: String(c.command ?? ''), result: String(c.result ?? '') })) : [],
     screenshots: Array.isArray(r.screenshots) ? r.screenshots.map(String) : [],
     fixInstructions: r.fixInstructions ? String(r.fixInstructions) : undefined,
+    businessChange: typeof r.businessChange === 'string' && r.businessChange.trim() ? r.businessChange.trim().slice(0, 500) : undefined,
   };
 }
 
@@ -586,6 +596,8 @@ export class Swarm {
     kimai: emptyKimai(),
     emailInbox: emptyInbox(),
     teams: emptyTeams(),
+    prDecisions: [],
+    mergeDenied: [],
   };
   /**
    * The CEO's office tools. Every session gets its own server: one can only be connected to one session at a time, so
@@ -743,6 +755,9 @@ export class Swarm {
       persist: () => this.writeState(),
       deliver: (text, colleague) => (colleague ? this.colleagueEmail(text) : this.messageCeo(text, 'email')),
       note: (text) => this.postMessage('office', text),
+      decide: (cmds) => this.chatDecisions(cmds, { via: 'email', managerName: this.state.settings.managerName || 'the manager' }),
+      // The manager's own address: their reply goes back to them, never to anyone else.
+      reply: (to, subject, text) => this.mailer.send({ from: this.state.settings.email.from, to, toName: this.state.settings.managerName || to, subject, text: emailText(text, this.state.settings.companyName, replyNote(this.state.settings.email, to)) }),
       changed: (emailInbox) => {
         this.save();
         this.broadcast({ type: 'emailInbox', emailInbox });
@@ -758,7 +773,7 @@ export class Swarm {
       get: (url, fresh) => this.mailer.get(url, fresh),
       post: (url, body, fresh) => this.mailer.botPost(url, body, fresh),
       persist: () => this.writeState(),
-      decide: (cmds, ctx) => this.teamsDecisions(cmds, ctx),
+      decide: (cmds, ctx) => this.chatDecisions(cmds, { via: 'teams', managerName: ctx.managerName }),
       deliverManager: (text, framed, via) => this.messageCeo(text, via, framed),
       deliverColleague: (framed) => this.colleagueTeams(framed),
       note: (text) => this.postMessage('office', text),
@@ -830,12 +845,11 @@ export class Swarm {
           cli: isCli(a.cli) ? a.cli : '',
           sessionCli: a.sessionCli ?? (a.sessionId ? 'claude' : null),
         })),
-        qa: (loaded.qa ?? []).map((q) => ({
+        qa: (loaded.qa ?? []).map(({ approvedSha: _sha, approvedAt: _at, ...q }: QaRecord & LegacyApproval) => ({
           ...q,
           testedSha: q.testedSha ?? null,
           passedSha: q.passedSha ?? null,
-          approvedSha: q.approvedSha ?? null,
-          approvedAt: q.approvedAt ?? null,
+          passedPatch: q.passedPatch ?? null,
           conflictFixSha: q.conflictFixSha ?? null,
           fixReason: q.fixReason ?? null,
           mergeFixes: q.mergeFixes ?? 0,
@@ -876,6 +890,8 @@ export class Swarm {
         kimai: loadKimai(loaded.kimai),
         emailInbox: loadInbox(loaded.emailInbox),
         teams: loadTeams(loaded.teams),
+        prDecisions: loadPrDecisions(loaded.prDecisions, (loaded.qa ?? []) as LegacyApproval[], loaded.settings?.managerName || 'the manager'),
+        mergeDenied: Array.isArray(loaded.mergeDenied) ? loaded.mergeDenied.filter((r) => typeof r === 'string') : [],
       };
       for (const m of this.state.messages) this.messageSeq = Math.max(this.messageSeq, m.id + 1);
       if (!EFFORTS.includes(this.state.settings.defaultEffort)) this.state.settings.defaultEffort = 'medium';
@@ -924,6 +940,7 @@ export class Swarm {
     } catch {
       // first run
     }
+    this.clearStaleCards();
     await this.voice.init();
     await this.weather.init();
     await this.notifier.init();
@@ -1393,8 +1410,8 @@ export class Swarm {
 
   private setQa(rec: QaRecord, patch: Partial<QaRecord>) {
     const told = rec.status === 'needs-human' && rec.escalated;
-    // A new QA round asks for a fresh approval too; only conflict resolution stays in the approved merge line.
-    if (patch.status === 'queued') Object.assign(patch, { approvedSha: null, approvedAt: null });
+    // A new signed-off head has its own fingerprint, taken at the merge gate's next look (an approval is kept: approval.ts).
+    if (patch.passedSha !== undefined && patch.passedSha !== rec.passedSha && patch.passedPatch === undefined) patch.passedPatch = null;
     Object.assign(rec, patch, { updatedAt: Date.now() });
     if (rec.status !== 'passed') rec.heldFor = null; // a new pass weighs the hold again
     if (!this.state.qa.includes(rec)) return; // it left QA (its PR closed) while a session on it was still wrapping up
@@ -1734,12 +1751,101 @@ export class Swarm {
     return this.repoView(repo);
   }
 
+  // ---------- the manager's PR decisions (approval.ts) ----------
+
+  /** The manager's decision on a PR, if one is on record. */
+  private prDecision(repoId: string, pr: number): PrDecision | undefined {
+    return this.state.prDecisions.find((d) => d.repoId === repoId && d.pr === pr);
+  }
+
+  /** A standing approval: the PR goes through the merge gate whatever holds it, and never comes back to a card. */
+  private approved(repoId: string, pr: number): PrDecision | undefined {
+    const d = this.prDecision(repoId, pr);
+    return d?.verdict === 'approve' ? d : undefined;
+  }
+
+  /** Whether a decision is on record for a PR's changes as they are: no card, no brief, no alert. */
+  private decided(repoId: string, pr: number, fingerprint: string | null | undefined): boolean {
+    return decisionStands(this.prDecision(repoId, pr), fingerprint ?? null);
+  }
+
+  /**
+   * swarm:hold freezes a PR: no main merges, no QA rounds, no new cards or briefs, until the label goes or the manager
+   * approves it. A "keep paused" answer keeps it frozen without a card.
+   */
+  private frozenPull(repo: PersistedRepo, pr: Pick<PullInfo, 'number' | 'labels'>): boolean {
+    return !!pr.labels?.some((l) => l.toLowerCase() === HOLD_LABEL) && !this.approved(repo.id, pr.number);
+  }
+
+  /**
+   * The fingerprint of a PR's own changes at `headSha`, asked once per head; null when GitHub can't say, or when the
+   * PR moved on while it was read (so a newer push is never taken for the head the office signed off).
+   */
+  private async fingerprintOf(repo: PersistedRepo, number: number, headSha: string | null): Promise<string | null> {
+    if (!headSha) return null;
+    const key = `${repo.id}#${number}`;
+    const seen = this.patchSeen.get(key);
+    if (seen?.sha === headSha) return seen.fp;
+    try {
+      const files = await this.backend.prPatch(repo.fullName, number);
+      if ((await this.backend.prDetails(repo.fullName, number)).headSha !== headSha) return null;
+      const fp = patchFingerprint(files);
+      this.patchSeen.set(key, { sha: headSha, fp });
+      return fp;
+    } catch (err) {
+      console.warn(`could not read the changes of ${repo.fullName}#${number}: ${oneLine(err)}`);
+      return null;
+    }
+  }
+
+  /** Keep the manager's decision on a PR (a new one replaces the last), with who, how and when in the log. */
+  private recordDecision(repo: PersistedRepo, pr: number, verdict: PrVerdict, fingerprint: string | null, headSha: string | null, via: DecisionVia): PrDecision {
+    const d: PrDecision = { repoId: repo.id, pr, verdict, fingerprint, headSha, by: this.state.settings.managerName || 'the manager', via, at: Date.now() };
+    this.state.prDecisions = [...this.state.prDecisions.filter((x) => x.repoId !== repo.id || x.pr !== pr), d];
+    console.log(`🧭 ${decisionLine(d, repo.fullName)}`);
+    this.save();
+    return d;
+  }
+
+  /** The manager's decision no longer stands (they decided otherwise, QA found a business change, the label went, it closed). */
+  private dropDecision(repoId: string, pr: number, why: string) {
+    const d = this.prDecision(repoId, pr);
+    if (!d) return;
+    this.state.prDecisions = this.state.prDecisions.filter((x) => x !== d);
+    console.log(`🧭 ${d.verdict === 'approve' ? 'approval' : 'hold'} of ${repoId}#${pr} dropped: ${why}`);
+    this.save();
+  }
+
+  /**
+   * Once at start: cards left from before decisions were kept by fingerprint. A PR with a decision on record loses its
+   * waiting card, its clock and its brief; a decision whose PR left QA (merged or closed) goes. Merged PRs' own records
+   * go at their floor's first sync, as always.
+   */
+  private clearStaleCards() {
+    let cleared = 0;
+    const open = new Set(this.state.qa.map((q) => prDecisionKey(q.repoId, q.prNumber)));
+    this.state.prDecisions = this.state.prDecisions.filter((d) => open.has(prDecisionKey(d.repoId, d.pr)));
+    for (const d of this.state.prDecisions) {
+      const rec = this.state.qa.find((q) => q.repoId === d.repoId && q.prNumber === d.pr);
+      if (d.verdict === 'approve' && rec?.heldFor) {
+        rec.heldFor = null;
+        cleared++;
+      }
+      const before = this.state.decisions.length;
+      this.state.decisions = this.state.decisions.filter((r) => r.repoId !== d.repoId || r.kind !== 'pr' || r.number !== d.pr);
+      cleared += before - this.state.decisions.length;
+      delete this.state.decisionNotes[decisionKeyOf(d.repoId, d.pr)];
+    }
+    if (cleared) console.log(`🧭 cleared ${cleared} stale card${cleared === 1 ? '' : 's'} for PRs already decided`);
+  }
+
   // ---------- auto-merge ----------
 
   /**
-   * Auto-merge (floors with it on): a swarm PR merges itself once QA has signed off on its latest commit and GitHub's
-   * checks are green. Failing checks and merge conflicts go back to a developer; new commits after QA's sign-off send
-   * it back to QA. Merging deletes the remote branch, and the floor's folder then fast-forwards (syncRepo sees the merge).
+   * Auto-merge (floors with it on, and PRs the manager approved): a swarm PR merges itself once QA has signed off on its
+   * latest changes and GitHub's checks are green. Failing checks and merge conflicts go back to a developer; new changes
+   * after QA's sign-off send it back to QA (main merged in is not a change: approval.ts). Merging deletes the remote
+   * branch, and the floor's folder then fast-forwards (syncRepo sees the merge).
    */
   private async advanceMerges(repo: PersistedRepo) {
     const rt = this.repoRt.get(repo.id);
@@ -1747,14 +1853,20 @@ export class Swarm {
     rt.merging = true;
     let merged = false;
     try {
-      for (const rec of this.state.qa.filter((q) => q.repoId === repo.id && q.status === 'passed' && (repo.autoMerge || q.approvedSha))) {
+      for (const rec of this.state.qa.filter((q) => q.repoId === repo.id && q.status === 'passed' && (repo.autoMerge || this.approved(repo.id, q.prNumber)))) {
         const pr = rt.pulls.find((p) => p.number === rec.prNumber && p.state === 'OPEN');
         if (!pr || !pr.headRefName.startsWith('swarm/')) continue; // people's own PRs are theirs to merge
         // Only act on PR data fetched after the record last changed (a fix may have just pushed).
         if ((rt.fetchedAt ?? 0) < rec.updatedAt) continue;
         try {
+          // Taking the label off releases a "keep paused" answer.
+          if (this.prDecision(repo.id, pr.number)?.verdict === 'hold' && !pr.labels?.some((l) => l.toLowerCase() === HOLD_LABEL)) this.dropDecision(repo.id, pr.number, `${HOLD_LABEL} was removed`);
           const held = await this.holdFor(repo, pr);
           if (held !== (rec.heldFor ?? null)) this.setHeld(repo, rec, pr, held);
+          if (this.frozenPull(repo, pr)) {
+            this.mergeNote(rec, `frozen by ${HOLD_LABEL}: nothing changes until you decide or remove the label`);
+            continue;
+          }
           if (await this.advanceMerge(repo, rec, pr, !!held)) merged = true;
         } catch (err) {
           console.warn(`auto-merge of ${repo.fullName}#${pr.number} failed`, err);
@@ -1775,7 +1887,7 @@ export class Swarm {
    * floor, work that isn't routine. null: it may merge itself. Its changed files are read once per head commit.
    */
   private async holdFor(repo: PersistedRepo, pr: PullInfo): Promise<string | null> {
-    if (this.state.qa.some((q) => q.repoId === repo.id && q.prNumber === pr.number && q.approvedSha)) return null;
+    if (this.approved(repo.id, pr.number)) return null;
     if (!repo.holdPaths.length && !repo.routineOnly) return holdReason(pr.labels, null, []);
     const key = `${repo.id}#${pr.number}`;
     let seen = this.prFilesSeen.get(key);
@@ -1790,27 +1902,42 @@ export class Swarm {
   private setHeld(repo: PersistedRepo, rec: QaRecord, pr: PullInfo, held: string | null) {
     const first = !!held && !rec.heldFor;
     this.setQa(rec, { heldFor: held, mergeNote: null });
-    if (!first) return;
+    if (!first || this.decided(repo.id, pr.number, rec.passedPatch)) return;
     this.postMessage('office', `✋ PR #${pr.number} on ${repo.fullName} passed QA and is held for you: ${pr.title} (${held}).`);
     this.decisionTickSoon(); // the phone hears from the decision clock, with the brief (decisionAlert)
   }
 
-  /** One step toward merging a QA-passed PR. Returns true when it merged. */
   /**
-   * One step towards merging a passed PR. A held one takes every step but the merge itself: its conflicts go back to a
-   * developer and its branch is kept up to date, so it can be merged the moment the manager approves it.
+   * One step towards merging a passed PR. Returns true when it merged. A held one takes every step but the merge itself:
+   * its conflicts go back to a developer and its branch is kept up to date, so it can be merged the moment the manager
+   * approves it.
    */
   private async advanceMerge(repo: PersistedRepo, rec: QaRecord, pr: PullInfo, held = false): Promise<boolean> {
     let step = mergeStep(pr, rec, Date.now(), { base: repo.defaultBranch });
     if (step.do === 'details') {
       // GitHub works mergeability out lazily and lists often say UNKNOWN; asking about the PR itself gets an answer.
       pr = await this.mergeDetails(repo, pr.number, pr);
-      if (rec.approvedSha && approvedMergeStep(pr).do === 'details') return this.mergeNote(rec, 'GitHub is checking it can merge');
+      if (this.approved(repo.id, rec.prNumber) && approvedMergeStep(pr).do === 'details') return this.mergeNote(rec, 'GitHub is checking it can merge');
       step = mergeStep(pr, rec, Date.now(), { base: repo.defaultBranch, detailed: true });
     }
     Object.assign(rec, step.set);
+    // The signed-off changes' fingerprint, taken while the head is still the signed-off one.
+    if (pr.headSha === rec.passedSha && !rec.passedPatch) rec.passedPatch = await this.fingerprintOf(repo, pr.number, pr.headSha);
+    const approval = this.approved(repo.id, rec.prNumber);
+    if (approval && approval.fingerprint === null && pr.headSha === rec.passedSha && rec.passedPatch) {
+      approval.fingerprint = rec.passedPatch; // an approval from before fingerprints: these are the changes it is for
+      this.save();
+    }
     if (step.do === 'requeue') {
-      // Commits arrived after QA's sign-off: they get tested too.
+      // Commits since QA's sign-off. Main merged in (by the office or a developer) leaves the PR's own changes as they
+      // were: the sign-off moves to the new head, with no QA round and nothing new for the manager.
+      const now = rec.passedPatch ? await this.fingerprintOf(repo, pr.number, pr.headSha) : null;
+      if (now && now === rec.passedPatch) {
+        this.setQa(rec, { passedSha: pr.headSha, passedPatch: now, mergeNote: `${repo.defaultBranch} merged in; the changes are the same` });
+        return this.advanceMerge(repo, rec, pr, held);
+      }
+      // The PR's own changes moved: QA tests them. An approval stays; the manager hears again only if QA reports a
+      // business-level change (onQaFinished).
       this.setQa(rec, { status: 'queued', round: rec.round + 1, retests: rec.retests + 1, mergeNote: null, pendingSince: null });
       setTimeout(() => this.schedule(), 200);
       return false;
@@ -1851,6 +1978,7 @@ export class Swarm {
       }
     }
     if (error && /head (branch|commit)/i.test(error)) return this.mergeNote(rec, 'new commits arrived; QA checks them first'); // the next sync re-queues it
+    if (error && NO_MERGE_RIGHTS.test(error)) return this.mergeDenied(repo, rec, pr, error);
     if (error) {
       rec.mergeRetryAt = Date.now() + MERGE_RETRY_MS;
       if (!rec.alerted) {
@@ -1859,10 +1987,27 @@ export class Swarm {
       }
       return this.mergeNote(rec, `merge blocked: ${error}`);
     }
+    if (this.state.mergeDenied.includes(repo.id)) this.state.mergeDenied = this.state.mergeDenied.filter((r) => r !== repo.id);
     this.toast('success', `🔀 Merged PR #${pr.number} into ${repo.defaultBranch}: ${pr.title}`);
     this.notifyMerge(repo, pr.number, pr.title);
     await this.closeResolvedIssues(repo, pr.number, pr);
     return true;
+  }
+
+  /**
+   * GitHub refused the merge for lack of permission: the manager hears once per repo, plainly, instead of being asked
+   * again. The office keeps the PR up to date and tries again now and then, so it merges once it may.
+   */
+  private mergeDenied(repo: PersistedRepo, rec: QaRecord, pr: PullInfo, error: string) {
+    rec.mergeRetryAt = Date.now() + MERGE_RETRY_MS;
+    if (!this.state.mergeDenied.includes(repo.id)) {
+      this.state.mergeDenied.push(repo.id);
+      this.save();
+      const text = `🔒 The office may not merge on ${repo.fullName} (GitHub: ${error}). PR #${pr.number} (${pr.title}) is approved, up to date and green: merge it yourself, or give the office's GitHub account permission to merge. Your approvals there stand; you will not be asked about them again.`;
+      this.postMessage('office', text);
+      this.notifier.notify('needsHuman', `No merge permission on ${repo.fullName}`, text, `merge permission ${repo.fullName}`, pr.url);
+    }
+    return this.mergeNote(rec, 'approved and ready: the office has no permission to merge it');
   }
 
   /** Fresh check names come from details; keep run URLs from the listing only when it describes the same head. */
@@ -1875,20 +2020,28 @@ export class Swarm {
     };
   }
 
-  /** Bringing the base into a passed branch preserves its sign-off; CI still checks the resulting head. */
+  /**
+   * Bring the base into a passed branch. Its sign-off moves to the new head when the PR's own changes are the same
+   * (approval.ts); GitHub often finishes the update a little later, and the next look moves it then. CI still checks
+   * the new head before the merge.
+   */
   private async updateMergeBranch(repo: PersistedRepo, rec: QaRecord, pr: PullInfo) {
     this.mergeNote(rec, `updating the branch with ${repo.defaultBranch}`);
+    const signed = rec.passedPatch ?? (await this.fingerprintOf(repo, pr.number, pr.headSha));
+    if (signed && !rec.passedPatch && pr.headSha === rec.passedSha) rec.passedPatch = signed;
     await this.backend.updateBranch(repo.fullName, pr.number);
     const details = await this.backend.prDetails(repo.fullName, pr.number);
-    this.setQa(rec, { passedSha: details.headSha });
+    if (details.headSha === rec.passedSha || !signed) return;
+    if ((await this.fingerprintOf(repo, pr.number, details.headSha)) === signed) this.setQa(rec, { passedSha: details.headSha, passedPatch: signed });
   }
 
   /**
-   * An explicit approval survives conflicts, running checks and a GitHub merge race. Keep it on the QA record before
-   * doing any work, so the normal merge gate can finish later (even on a floor with automatic merging turned off).
-   * People's own branches keep the manager's existing direct-merge action; the office never takes over their fixes.
+   * An explicit approval survives main moving, conflicts, running checks and a GitHub merge race. It is recorded by PR
+   * number with the fingerprint of the PR's changes (approval.ts) before any work, so the normal merge gate can finish
+   * later (even on a floor with automatic merging turned off). People's own branches keep the manager's existing
+   * direct-merge action; the office never takes over their fixes.
    */
-  private async approveMerge(repo: PersistedRepo, number: number): Promise<string | null> {
+  private async approveMerge(repo: PersistedRepo, number: number, via: DecisionVia = 'room'): Promise<string | null> {
     const listed = this.repoRt.get(repo.id)?.pulls.find((p) => p.number === number);
     let pr = await this.mergeDetails(repo, number, listed);
     if (!pr.headRefName.startsWith('swarm/')) {
@@ -1906,7 +2059,9 @@ export class Swarm {
       this.queueQa(repo, number, null, pr.closesIssues[0] ?? null);
       rec = this.state.qa.find((q) => q.repoId === repo.id && q.prNumber === number)!;
     }
-    this.setQa(rec, { approvedSha: pr.headSha, approvedAt: Date.now(), status: 'passed', heldFor: null, passedSha: pr.headSha, preQa: null, mergeRetryAt: null });
+    const fingerprint = await this.fingerprintOf(repo, number, pr.headSha);
+    this.recordDecision(repo, number, 'approve', fingerprint, pr.headSha, via);
+    this.setQa(rec, { status: 'passed', heldFor: null, passedSha: pr.headSha, passedPatch: fingerprint, preQa: null, mergeRetryAt: null });
     try {
       if (step.do === 'merge') {
         await this.mergePull(repo.id, number);
@@ -1929,7 +2084,12 @@ export class Swarm {
       this.mergeNote(rec, 'waiting for checks and mergeability');
       return 'It is waiting for checks and GitHub to confirm it can merge; it merges by itself once ready.';
     } catch (err) {
-      this.setQa(rec, { mergeRetryAt: Date.now() + MERGE_RETRY_MS, mergeNote: `merge blocked: ${oneLine(err)}` });
+      const error = oneLine(err);
+      if (NO_MERGE_RIGHTS.test(error)) {
+        this.mergeDenied(repo, rec, pr, error);
+        return 'The office has no permission to merge on this repo; your approval is saved, merge it yourself.';
+      }
+      this.setQa(rec, { mergeRetryAt: Date.now() + MERGE_RETRY_MS, mergeNote: `merge blocked: ${error}` });
       return 'GitHub could not finish the merge yet; your approval is saved and the office retries through the merge gate.';
     }
   }
@@ -2358,6 +2518,8 @@ export class Swarm {
     this.clearPrepStrikes(repo.id, prNumber);
     this.fixNudged.delete(`${repo.id}#${prNumber}`);
     this.prFilesSeen.delete(`${repo.id}#${prNumber}`);
+    this.patchSeen.delete(`${repo.id}#${prNumber}`);
+    this.dropDecision(repo.id, prNumber, 'it left QA (merged or closed)');
     this.save();
   }
 
@@ -3238,7 +3400,7 @@ export class Swarm {
   }
 
   private buildQaSystemAppend(a: PersistedAgent, repo: PersistedRepo, cwd: string, branch: string, pr: PrDetails, testStep: string, deps?: DepsOutcome) {
-    return qaSystemPrompt({ agent: a, repo, port: this.port(a), cwd, branch, pr, testStep, depsLine: depsPromptLine(deps) });
+    return qaSystemPrompt({ agent: a, repo, port: this.port(a), cwd, branch, pr, testStep, depsLine: depsPromptLine(deps), approvedBefore: !!this.approved(repo.id, pr.number) });
   }
 
   private async runQa(a: PersistedAgent, repo: PersistedRepo, rec: QaRecord) {
@@ -3423,6 +3585,7 @@ export class Swarm {
         qaChecks: pull?.checks ?? null,
         shots,
       });
+      if (pass) await this.approvalAfterQa(repo, rec, report.businessChange);
       // QA's findings travel with the merge fix; the developer's push then gets one more QA round.
       if (next === 'conflict') this.sendBack(repo, rec, 'conflict', conflictFixInstructions(fixInstructions, repo.defaultBranch), false);
       const triaged = nextStatus === 'needs-human' && this.stuck(rec, {}, `it failed QA ${qaRounds} times, the most QA rounds a PR gets (${MAX_QA_ROUNDS})`);
@@ -3436,6 +3599,27 @@ export class Swarm {
               ? `❌ ${a.name} failed PR #${rec.prNumber}, and it conflicts with ${repo.defaultBranch}; sending it back to merge and fix`
               : `❌ ${a.name} failed PR #${rec.prNumber}; sending it back to the developer`,
       );
+    }
+  }
+
+  /**
+   * QA passed a PR the manager had approved before its changes moved: the approval carries to these changes, unless QA
+   * reports a business-level change. Then it comes back to the manager as a new decision, once.
+   */
+  private async approvalAfterQa(repo: PersistedRepo, rec: QaRecord, businessChange: string | undefined) {
+    const approval = this.approved(repo.id, rec.prNumber);
+    if (!approval) return;
+    if (businessChange) {
+      this.dropDecision(repo.id, rec.prNumber, `QA reports a business-level change: ${businessChange}`);
+      this.postMessage('office', `🧭 PR #${rec.prNumber} on ${repo.fullName} changed after your approval, and QA reports a business-level change: ${businessChange} It comes back to you for a new decision.`);
+      return;
+    }
+    const fingerprint = await this.fingerprintOf(repo, rec.prNumber, rec.passedSha);
+    if (fingerprint && !rec.passedPatch) rec.passedPatch = fingerprint;
+    if (fingerprint && fingerprint !== approval.fingerprint) {
+      Object.assign(approval, { fingerprint, headSha: rec.passedSha });
+      console.log(`🧭 approval of ${repo.fullName}#${rec.prNumber} carried to its new changes: QA found no business-level change`);
+      this.save();
     }
   }
 
@@ -3826,6 +4010,7 @@ export class Swarm {
   private issueFailures = new Map<string, { count: number; at: number }>(); // `${repoId}#${issue}` → failed sessions on it, and the last one
   private nudged = new Set<string>(); // `${repoId}#${issue}`: its agent was asked once to finish the missing PR
   private prFilesSeen = new Map<string, { sha: string; files: string[] }>(); // `${repoId}#${pr}`: its changed files at that head, for merge holds
+  private patchSeen = new Map<string, { sha: string; fp: string }>(); // `${repoId}#${pr}`: the fingerprint of its changes at that head (approval.ts)
   private fixNudged = new Set<string>(); // `${repoId}#${pr}`: its fix session was asked once to push or say why not
   private pausedUntil = 0; // Claude's usage limit was hit: nothing new starts before this
   private pacingUntil = 0; // Claude warned about usage: new issues are paced until this
@@ -6119,8 +6304,10 @@ export class Swarm {
       for (const i of rt.issues) if (i.labels.some((l) => l.toLowerCase() === NEEDS_INPUT)) out.push({ repoId: repo.id, kind: 'issue', number: i.number, title: i.title, url: i.url });
       for (const q of this.state.qa) {
         if (q.repoId !== repo.id || q.status !== 'passed' || !q.heldFor) continue;
+        if (this.decided(repo.id, q.prNumber, q.passedPatch)) continue; // decided for these changes: no card, no brief
         const pr = rt.pulls.find((p) => p.number === q.prNumber && p.state === 'OPEN');
-        if (pr && !this.pullConflicts(pr)) out.push({ repoId: repo.id, kind: 'pr', number: pr.number, title: pr.title, url: pr.url });
+        // A frozen PR's conflict waits for the manager too: nothing resolves it while swarm:hold is on.
+        if (pr && (!this.pullConflicts(pr) || this.frozenPull(repo, pr))) out.push({ repoId: repo.id, kind: 'pr', number: pr.number, title: pr.title, url: pr.url });
       }
     }
     return out;
@@ -6315,7 +6502,7 @@ export class Swarm {
    */
   private reconcileDecisionConflicts(repo: PersistedRepo) {
     const pulls = this.repoRt.get(repo.id)?.pulls ?? [];
-    const hidden = new Set(pulls.filter((p) => p.state === 'OPEN' && this.pullConflicts(p)).map((p) => p.number));
+    const hidden = new Set(pulls.filter((p) => p.state === 'OPEN' && this.pullConflicts(p) && !this.frozenPull(repo, p)).map((p) => p.number));
     const before = this.state.decisions.length;
     this.state.decisions = this.state.decisions.filter((d) => d.repoId !== repo.id || d.kind !== 'pr' || !hidden.has(d.number) || d.appliedAt !== null);
     let changed = before !== this.state.decisions.length;
@@ -6342,7 +6529,8 @@ export class Swarm {
     for (const q of this.state.qa) {
       if (q.status !== 'needs-human' || !q.escalated) continue;
       const pr = this.repoRt.get(q.repoId)?.pulls.find((p) => p.number === q.prNumber && p.state === 'OPEN');
-      if (pr && !this.pullConflicts(pr) && !out.some((o) => o.repoId === q.repoId && o.number === pr.number)) out.push({ repoId: q.repoId, kind: 'pr', number: pr.number, title: pr.title, url: pr.url, reason: 'stuck' });
+      const repo = this.state.repos.find((r) => r.id === q.repoId);
+      if (pr && repo && (!this.pullConflicts(pr) || this.frozenPull(repo, pr)) && !out.some((o) => o.repoId === q.repoId && o.number === pr.number)) out.push({ repoId: q.repoId, kind: 'pr', number: pr.number, title: pr.title, url: pr.url, reason: 'stuck' });
     }
     return out;
   }
@@ -6397,20 +6585,25 @@ export class Swarm {
     return { repo, item };
   }
 
-  /** Resolve Teams commands against the same open cards as the Decision room. */
-  private async teamsDecisions(commands: TeamsDecisionCommand[], ctx: TeamsDecisionContext): Promise<string[]> {
+  /**
+   * The manager's decision commands from Teams or email (teamsDecision.ts), applied as card commands are. An approve,
+   * merge or keep-paused answer also counts for an open swarm PR with no card right now (it is being tested or brought
+   * up to date): it is recorded by PR number, so it is not asked again. Only the manager's own messages reach here.
+   */
+  private async chatDecisions(commands: TeamsDecisionCommand[], who: { via: 'teams' | 'email'; managerName: string }): Promise<string[]> {
     const results: string[] = [];
+    const where = who.via === 'teams' ? 'Teams' : 'Email';
     for (const cmd of commands) {
       try {
-        if (cmd.kind === 'no-number') throw new HttpError(400, 'Which card? Include its number, for example approve #114.');
+        if (cmd.kind === 'no-number') throw new HttpError(400, 'Which PR? Include its number, for example "approve #114", "#114 merge" or "#127 keep paused".');
         if (cmd.kind === 'close') throw new HttpError(400, `Close #${cmd.number} only in the Decision room.`);
-        const matches = this.openDecisions().filter((d) => d.number === cmd.number && (!cmd.repo || this.repo(d.repoId).fullName.toLowerCase().includes(cmd.repo.toLowerCase())));
-        if (!matches.length) throw new HttpError(404, `No open card #${cmd.number}.`);
+        const fits = (repoId: string) => !cmd.repo || this.repo(repoId).fullName.toLowerCase().includes(cmd.repo.toLowerCase());
+        const matches = this.openDecisions().filter((d) => d.number === cmd.number && fits(d.repoId));
         if (matches.length > 1) {
           const examples = matches.map((d) => `approve ${this.repo(d.repoId).fullName.split('/').at(-1)} #${cmd.number}`);
           throw new HttpError(409, `#${cmd.number} is open on more than one floor: write ${examples.join(' or ')}.`);
         }
-        const card = matches[0];
+        const card = matches[0] ?? this.uncardedPull(cmd.number, fits, cmd.kind);
         let answer: string;
         if (cmd.kind === 'retry-qa') {
           if (card.kind !== 'pr') throw new HttpError(400, `#${cmd.number} is not a PR card; retry QA needs a PR.`);
@@ -6422,11 +6615,14 @@ export class Swarm {
           this.answered(card.repoId, card.kind, card.number, answer);
           this.emitDecisions();
           setTimeout(() => this.schedule(), 200);
+        } else if (cmd.kind === 'merge' || cmd.kind === 'hold' || (cmd.kind === 'approve' && !matches.length)) {
+          if (card.kind !== 'pr') throw new HttpError(400, `#${cmd.number} is an issue, not a PR: answer it with approve or an option.`);
+          answer = cmd.kind === 'hold' ? await this.holdPr(this.repo(card.repoId), card.number, who.via) : await this.mergeByManager(this.repo(card.repoId), card.number, who.via, !matches.length);
         } else {
           const body = cmd.kind === 'option' ? { choice: 'option', option: cmd.option } : cmd.kind === 'send-back' ? { choice: 'send-back', note: cmd.note } : { choice: 'approve' };
-          answer = (await this.answerDecision(card.repoId, card.number, body, 'teams')).answer;
+          answer = (await this.answerDecision(card.repoId, card.number, body, who.via)).answer;
         }
-        this.postMessage('office', `Teams: ${ctx.managerName} ${answer} — #${card.number} (${this.repo(card.repoId).fullName})`);
+        this.postMessage('office', `${where}: ${who.managerName} ${answer} — #${card.number} (${this.repo(card.repoId).fullName})`);
         results.push(`Done: #${card.number} ${answer.replace(/[.!\s]+$/, '')}.`);
       } catch (err) {
         results.push(`Not done: ${err instanceof Error ? err.message : String(err)}`);
@@ -6435,12 +6631,64 @@ export class Swarm {
     return results;
   }
 
+  /** An open swarm PR with no card, for an approve, merge or keep-paused answer by number; throws when there is none or several. */
+  private uncardedPull(number: number, fits: (repoId: string) => boolean, kind: TeamsDecisionCommand['kind']) {
+    if (kind !== 'approve' && kind !== 'merge' && kind !== 'hold') throw new HttpError(404, `No open card #${number}.`);
+    const found = this.state.qa
+      .filter((q) => q.prNumber === number && fits(q.repoId))
+      .map((q) => ({ q, pr: this.repoRt.get(q.repoId)?.pulls.find((p) => p.number === number && p.state === 'OPEN') }))
+      .filter((x): x is { q: QaRecord; pr: PullInfo } => !!x.pr && x.pr.headRefName.startsWith('swarm/'));
+    if (!found.length) throw new HttpError(404, `No open card or office PR #${number}.`);
+    if (found.length > 1) throw new HttpError(409, `PR #${number} is open on more than one floor: name the repo, for example approve ${this.repo(found[0].q.repoId).fullName.split('/').at(-1)} #${number}.`);
+    const { q, pr } = found[0];
+    return { repoId: q.repoId, kind: 'pr' as const, number, title: pr.title, url: pr.url, reason: 'held' as DecisionReason };
+  }
+
+  /**
+   * The manager's "merge" (or an approve with no card): recorded and merged through the gate. A PR QA is still testing
+   * or a developer is still fixing keeps that work: the approval is recorded and it merges once QA passes and checks
+   * are green, without coming back to the manager.
+   */
+  private async mergeByManager(repo: PersistedRepo, number: number, via: DecisionVia, uncarded: boolean): Promise<string> {
+    const sign = `\n\n_Answered by ${this.state.settings.managerName || 'the manager'} ${via === 'email' ? 'by email' : via === 'teams' ? 'in Teams' : 'in the Decision room'} (cubefarm)._\n${OFFICE_MARK}`;
+    const rec = this.state.qa.find((q) => q.repoId === repo.id && q.prNumber === number);
+    if (uncarded && rec && rec.status !== 'passed' && rec.status !== 'needs-human') {
+      const listed = this.repoRt.get(repo.id)?.pulls.find((p) => p.number === number);
+      this.recordDecision(repo, number, 'approve', await this.fingerprintOf(repo, number, listed?.headSha ?? null), listed?.headSha ?? null, via);
+      await this.backend.commentIssue(repo.fullName, number, `Decision: Merge. It merges once QA passes and the checks are green.${sign}`);
+      this.answered(repo.id, 'pr', number, 'approved the merge');
+      return 'approved the merge; it merges once QA passes and the checks are green';
+    }
+    await this.backend.commentIssue(repo.fullName, number, `Decision: Merge.${sign}`);
+    this.answered(repo.id, 'pr', number, 'approved the merge');
+    const next = await this.approveMerge(repo, number, via);
+    this.emitDecisions();
+    return `approved the merge${next ? `. ${next}` : ''}`;
+  }
+
+  /** The manager's "keep paused": swarm:hold on the PR and the answer on record, so it is frozen and not asked again. */
+  private async holdPr(repo: PersistedRepo, number: number, via: DecisionVia): Promise<string> {
+    const pr = this.repoRt.get(repo.id)?.pulls.find((p) => p.number === number && p.state === 'OPEN');
+    if (!pr) throw new HttpError(404, `PR #${number} is not open on ${repo.fullName}.`);
+    if (!pr.labels?.some((l) => l.toLowerCase() === HOLD_LABEL)) {
+      await this.backend.editIssue(repo.fullName, number, { addLabels: [HOLD_LABEL] });
+      pr.labels = [...(pr.labels ?? []), HOLD_LABEL];
+    }
+    this.recordDecision(repo, number, 'hold', await this.fingerprintOf(repo, number, pr.headSha), pr.headSha, via);
+    const sign = `\n\n_Answered by ${this.state.settings.managerName || 'the manager'} ${via === 'email' ? 'by email' : via === 'teams' ? 'in Teams' : 'in the Decision room'} (cubefarm)._\n${OFFICE_MARK}`;
+    await this.backend.commentIssue(repo.fullName, number, `Decision: Keep paused. It stays as it is (${HOLD_LABEL}) until the label is removed or the manager decides again.${sign}`);
+    this.answered(repo.id, 'pr', number, 'kept it paused');
+    this.emitRepo(repo);
+    this.emitDecisions();
+    return 'kept it paused';
+  }
+
   /**
    * The manager's answer from a card (decisionAnswer.ts answerPlan): an explicit "Decision:" comment on GitHub, then the
    * issue's labels (or its close), or the PR's merge, send-back or close through the office's own actions. The 48-hour
    * clock stops.
    */
-  async answerDecision(repoId: string, number: number, body: unknown, via: 'room' | 'teams' = 'room') {
+  async answerDecision(repoId: string, number: number, body: unknown, via: 'room' | 'teams' | 'email' = 'room') {
     const { repo, item } = this.openDecision(repoId, number);
     let choice;
     try {
@@ -6467,13 +6715,14 @@ export class Swarm {
       this.emitRepo(repo);
       setTimeout(() => this.schedule(), 200);
     } else if (plan.pr?.do === 'merge') {
-      const next = await this.approveMerge(repo, number);
+      const next = await this.approveMerge(repo, number, via);
       if (next) {
         plan.summary = `${plan.summary.replace(/[.!\s]+$/, '')}. ${next}`;
         this.answered(repo.id, item.kind, number, plan.summary);
       }
     } else if (plan.pr?.do === 'close') await this.closePull(repo.id, number);
     else if (plan.pr?.do === 'send-back') {
+      this.dropDecision(repo.id, number, 'the manager sent it back');
       const rec = this.state.qa.find((q) => q.repoId === repo.id && q.prNumber === number);
       if (rec?.status === 'passed') {
         this.resetManagerFixBudget(repo.id, number);
@@ -6623,7 +6872,8 @@ export class Swarm {
           Promise.all(asks.map((i) => this.backend.latestIssueComment(repo.fullName, i.number))),
           this.backend.milestones(repo.fullName).catch(() => []),
         ]);
-        const waiting = waitingPulls(rt?.pulls ?? [], this.state.qa.filter((q) => q.repoId === repo.id), repo.autoMerge, repo.fullName.split('/')[1] ?? repo.fullName);
+        // A PR the manager already decided (for its changes now) isn't asked about again.
+        const waiting = waitingPulls(rt?.pulls ?? [], this.state.qa.filter((q) => q.repoId === repo.id && !(q.status === 'passed' && this.decided(repo.id, q.prNumber, q.passedPatch))), repo.autoMerge, repo.fullName.split('/')[1] ?? repo.fullName);
         return {
           name: repo.fullName,
           waiting: waiting.map((p) => ({ ...p, ...this.decisionInfo(repo.id, 'pr', p.number) })),

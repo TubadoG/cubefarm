@@ -76,6 +76,8 @@ You can answer an open Decision room card in the office's Teams channel or your 
 Write each command on its own line, always with the card number:
 
 - `approve #114` or `yes on #114`: apply the card's recommendation.
+- `#114 merge` or `merge #114`: merge it as it is (through the merge gate: up to date, green checks).
+- `#127 keep paused` or `hold #127`: add `swarm:hold` and keep it frozen, with no card, until the label goes.
 - `option 2 on #114`: choose an option (1–9).
 - `retry QA #114` or `retry qa on #114`: queue a PR card for QA again.
 - `send back #123: <note>`: send back with a required note of 1–1,000 characters.
@@ -85,6 +87,8 @@ Commands ignore case and allow leading @mentions and a trailing period. Several 
 If two floors have the same number, add a repo word: `approve regn #114` or `approve openRTSM #114`.
 It matches part of the repo's full name, ignoring case. Missing numbers (such as `yes on the merge`), closed or missing
 cards, and ambiguous numbers change nothing; the reply asks for the card or floor, or explains what was not found.
+An approve, merge or keep-paused answer for an office PR with no card right now (in QA, or being fixed) is recorded
+by its number all the same (docs/how-it-works.md, "How a decision is kept").
 Prose that merely mentions a number is not a command.
 
 Only your **Entra object id** on the manager list counts, never your display name. Colleague bots, other apps,

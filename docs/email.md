@@ -128,6 +128,10 @@ the phone marks them ✉️. Everything else is only listed. `server/mailInbox.t
 - Nothing is marked read or moved, so **Mail.Read** is enough. The ids handled and the last arrival time are saved
   before an email is passed on, so a restart never delivers one twice. Mail that arrived before reading was switched
   on (or back on) is never replayed.
+- Your own email answers decisions too: one command per line in the new text (`approve #114`, `#114 merge`,
+  `#127 keep paused`), applied as in Teams (docs/teams.md) and recorded by PR number. The office replies to you with
+  what it did, and the CEO is told not to answer them again. An email that reads like an answer but names no PR gets
+  one reply asking for the number, once per thread. Colleagues' and anyone else's email never decides anything.
 - A 403 from Graph puts one note in the phone thread ("the app may lack Mail.Read…"), and the office then checks
   every 30 minutes until a check succeeds. A 401 gets a new token and tries once more. Logs name the sender, the
   subject and the outcome, never the text.

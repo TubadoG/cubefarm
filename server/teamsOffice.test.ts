@@ -308,14 +308,14 @@ describe('Teams card answers', () => {
     expect(o.comment).not.toHaveBeenCalled();
     expect(o.replies()).toHaveLength(1);
     expect((o.replies()[0][1] as { text: string }).text.split('\n')).toEqual([
-      'Not done: No open card #999999.', `Not done: Close #${o.n} only in the Decision room.`,
-      'Not done: Which card? Include its number, for example approve #114.', 'Not done: The brief has no option 9.',
+      'Not done: No open card or office PR #999999.', `Not done: Close #${o.n} only in the Decision room.`,
+      'Not done: Which PR? Include its number, for example "approve #114", "#114 merge" or "#127 keep paused".', 'Not done: The brief has no option 9.',
     ]);
     await o.backend.closeIssue(REPO, o.n, 'Closed in the test.');
     await o.swarm.syncRepo(REPO);
     o.message(`approve #${o.n}`);
     await o.swarm.teams.check(true);
-    expect(o.replies().at(-1)?.[1]).toMatchObject({ text: `Not done: No open card #${o.n}.` });
+    expect(o.replies().at(-1)?.[1]).toMatchObject({ text: `Not done: No open card or office PR #${o.n}.` });
   });
 
   it.each([['option 2 on', 'chose option 2: 600: generous'], ['send back', 'answered: Use 90 instead']])('uses the room answer shape for %s', async (command, summary) => {

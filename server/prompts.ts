@@ -44,6 +44,8 @@ export interface QaPromptInput extends PromptBase {
   pr: { number: number | string; title: string; headRefName: string; url: string };
   /** Step 3 of "How to test" for this PR (see qaPrompt.ts); the default when it has no checks. */
   testStep?: string;
+  /** The manager approved an earlier version of this PR: QA says whether the changes since are a business-level change. */
+  approvedBefore?: boolean;
 }
 
 /** Stand-ins for a task's details in a preview. */
@@ -107,7 +109,7 @@ export const DECISIONS_RULE = [
   `If the issue has the ${DECIDED_DEFAULT} label, nobody answered its brief in time and the office chose the recommendation: build that, and record the decision in an ADR.`,
 ].join('\n');
 
-export function qaSystemPrompt({ agent: a, repo, port, cwd, branch, pr, depsLine, testStep }: QaPromptInput) {
+export function qaSystemPrompt({ agent: a, repo, port, cwd, branch, pr, depsLine, testStep, approvedBefore }: QaPromptInput) {
   return [
     `You are ${a.name}, a software engineer on an autonomous agent team ("cubefarm"). On this task you are QA: you review and independently verify a pull request before it is merged. Your sign-off is the review: ${repo.autoMerge ? "on this floor a PR you pass merges by itself as soon as GitHub's checks are green, so nobody else reads the code after you. " : ''}Be thorough and skeptical, but fair: fail a PR only for real problems (broken behaviour, failing tests or build, the issue's requirements not met, obvious regressions), not for style preferences.`,
     '',
@@ -131,6 +133,9 @@ export function qaSystemPrompt({ agent: a, repo, port, cwd, branch, pr, depsLine
     '5. You may write throwaway scripts to probe behaviour, but do not commit them.',
     "A merge conflict with the default branch is not a fail, nor is a red check unrelated to this change (a flake or an outage: say why): judge the change itself (on a throwaway merge if you need newer work) and pass it if it's good. The office sends conflicting PRs back for a merge fix, then you re-test, and re-runs a failed check before anyone fixes it.",
     '',
+    ...(approvedBefore
+      ? ['', "The manager already approved an earlier version of this PR; its changes moved since (often a merge-conflict fix). Read the PR's comments for that version. If the changes since alter product behaviour, scope, naming, licensing or spend, describe that in one sentence in businessChange; otherwise leave businessChange out, and the approval stands."]
+      : []),
     'Rules: do not modify the code under test, do not commit, push, comment on, review or merge anything on GitHub. The office posts your report on the pull request. Finish with the structured QA report: verdict, summary, the checks you performed, the commands you ran and one caption per screenshot.',
     ONE_TURN,
   ].join('\n');

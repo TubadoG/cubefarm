@@ -17,6 +17,7 @@ import { openMeteo, type WeatherApi } from './weather.ts';
 import type { AgentTerminal } from './terminal.ts';
 import type { OpsHistory } from './metrics.ts';
 import type { UsageWarning } from './pacing.ts';
+import type { PatchFile } from './approval.ts';
 import type { CliView, GhRepoSummary, IssueInfo, PullInfo } from '../shared/types.ts';
 
 /** Everything the swarm needs from the outside world. The demo backend fakes all of it. */
@@ -46,6 +47,8 @@ export interface Backend {
   prDetails(fullName: string, number: number): Promise<github.PrDetails>;
   /** The files a PR changes, for merge holds. */
   prFiles(fullName: string, number: number): Promise<string[]>;
+  /** The PR's diff file by file (merge-base..head), for the approval fingerprint (approval.ts). */
+  prPatch(fullName: string, number: number): Promise<PatchFile[]>;
   /** createdAt: when it was filed (absent when the demo no longer knows). */
   issueDetails(fullName: string, number: number): Promise<{ title: string; body: string; createdAt?: string }>;
   /** The newest comment's text on an issue, or null when nobody commented (the daily digest). */
@@ -156,6 +159,7 @@ export const realBackend: Backend = {
   prForBranch: github.prForBranch,
   prDetails: github.prDetails,
   prFiles: github.prFiles,
+  prPatch: github.prPatch,
   issueDetails: github.issueDetails,
   latestIssueComment: github.latestIssueComment,
   mergedPullsSince: github.mergedPullsSince,
